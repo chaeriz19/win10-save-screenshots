@@ -1,9 +1,10 @@
-//   saver.exe --install     add to Windows startup and start running
-//   saver.exe --uninstall   remove from Windows startup
-//   saver.exe               just run (no startup change)
+//   Double-click saver.exe         asks to install (copies itself to
+//                                  %LOCALAPPDATA%\ScreenshotSaver and adds that copy to startup)
+//   saver.exe --install            install without asking (also use this to update)
+//   saver.exe --uninstall          stop it and remove it from startup
 
-// taskkill /IM saver.exe /F        use this to kill the process.
-// use ./saver.exe --install to put it in startup
+// Build:
+//   g++ saver.cpp -o saver.exe -municode -mwindows -O2 -static -lgdiplus -lshell32 -luser32 -ladvapi32 -lole32
 
 #define _WIN32_WINNT 0x0A00   // Windows 10
 #define _WIN32_IE    0x0600   // needed for balloon notifications in NOTIFYICONDATA
@@ -97,8 +98,7 @@ static std::wstring MakeFilePath() {
     return g_saveDir + L"\\" + name;
 }
 
-// Adds/removes us from HKCU\...\Run, so Windows starts us at login.
-static bool SetStartup(bool enable) {
+static bool SetStartup(bool enable, const std::wstring& exePath = L"") {
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
                       L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
@@ -107,9 +107,7 @@ static bool SetStartup(bool enable) {
 
     LONG result;
     if (enable) {
-        wchar_t exePath[MAX_PATH];
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        std::wstring value = L"\"" + std::wstring(exePath) + L"\"";
+        std::wstring value = L"\"" + exePath + L"\"";
         result = RegSetValueExW(key, APP_NAME, 0, REG_SZ,
                                 reinterpret_cast<const BYTE*>(value.c_str()),
                                 static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
@@ -118,6 +116,60 @@ static bool SetStartup(bool enable) {
     }
     RegCloseKey(key);
     return result == ERROR_SUCCESS;
+}
+
+// ---------- installing ----------
+static std::wstring GetInstallPath() {
+    wchar_t localAppData[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData)))
+        return L"";
+    std::wstring dir = std::wstring(localAppData) + L"\\ScreenshotSaver";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\ScreenshotSaver.exe";
+}
+
+static std::wstring GetOwnPath() {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    return self;
+}
+
+static bool IsInstalledCopy() {
+    return _wcsicmp(GetOwnPath().c_str(), GetInstallPath().c_str()) == 0;
+}
+
+static void CloseRunningInstance() {
+    HWND other = FindWindowW(L"ScreenshotSaverWindow", nullptr);
+    if (!other) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(other, &pid);
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    PostMessageW(other, WM_CLOSE, 0, 0);
+    if (process) {
+        WaitForSingleObject(process, 5000);
+        CloseHandle(process);
+    }
+}
+
+static bool Install() {
+    CloseRunningInstance();
+    std::wstring target = GetInstallPath();
+    if (target.empty()) return false;
+
+    if (!IsInstalledCopy() && !CopyFileW(GetOwnPath().c_str(), target.c_str(), FALSE))
+        return false;
+    if (!SetStartup(true, target))
+        return false;
+
+    ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return true;
+}
+
+static void Uninstall() {
+    CloseRunningInstance();
+    SetStartup(false);
+    if (!IsInstalledCopy())
+        DeleteFileW(GetInstallPath().c_str());
 }
 
 // ---------- tray icon + notification ----------
@@ -194,7 +246,7 @@ static std::wstring SaveClipboardImage(HWND hwnd) {
     }
     if (!opened) return L"";
 
-     uint64_t hash = HashClipboardImage();
+    uint64_t hash = HashClipboardImage();
     if (hash != 0 && hash == g_lastImageHash) {
         CloseClipboard();
         return L"";
@@ -268,31 +320,37 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     std::wstring args = cmdLine ? cmdLine : L"";
 
     if (args.find(L"--uninstall") != std::wstring::npos) {
-        bool ok = SetStartup(false);
-        MessageBoxW(nullptr,
-                    ok ? L"Removed from startup.\nRight-click the tray icon > Quit to stop it now."
-                       : L"Could not remove from startup (maybe it wasn't installed).",
-                    APP_NAME, MB_OK);
+        Uninstall();
+        MessageBoxW(nullptr, L"ScreenshotSaver is stopped and removed from startup.", APP_NAME, MB_OK);
+        return 0;
+    }
+
+    // --install, or double-clicked the downloaded exe (not the installed copy)
+    bool wantsInstall = args.find(L"--install") != std::wstring::npos;
+    if (!wantsInstall && args.empty() && !IsInstalledCopy()) {
+        wantsInstall = MessageBoxW(nullptr,
+            L"Install ScreenshotSaver?\n\nIt will start with Windows and save your screenshots automatically.\n"
+            L"Choose No to just run it once.",
+            APP_NAME, MB_YESNO | MB_ICONQUESTION) == IDYES;
+    }
+    if (wantsInstall) {
+        if (Install())
+            MessageBoxW(nullptr,
+                L"Installed! ScreenshotSaver is running now (see the tray icon) and starts with Windows.\n\n"
+                L"You can delete the file you downloaded.",
+                APP_NAME, MB_OK | MB_ICONINFORMATION);
+        else
+            MessageBoxW(nullptr, L"Installing failed.", APP_NAME, MB_OK | MB_ICONERROR);
         return 0;
     }
 
     // Only one copy may run, otherwise every screenshot gets saved twice.
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\ScreenshotSaver_SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (args.find(L"--install") != std::wstring::npos) SetStartup(true);
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
         return 0;
-    }
 
     g_saveDir = GetSaveDir();
     if (g_saveDir.empty()) return 1;
-
-    if (args.find(L"--install") != std::wstring::npos) {
-        bool ok = SetStartup(true);
-        std::wstring text = ok
-            ? L"Added to startup. It is running now (see the tray icon) and saves screenshots to\n" + g_saveDir
-            : L"Could not add to startup.";
-        MessageBoxW(nullptr, text.c_str(), APP_NAME, MB_OK);
-    }
 
     GdiplusStartupInput gdiplusInput;
     ULONG_PTR gdiplusToken;
